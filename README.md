@@ -1,86 +1,71 @@
-# FR Domain Watcher
+# ExpiredDomains FR Watcher
 
-Détecte automatiquement les noms de domaine .fr libres chaque jour avec un historique web.
+This repo watches the ExpiredDomains.net `.fr` deleted list, then validates candidates with live DNS and AFNIC RDAP before sending a daily CSV by email.
 
-## Pipeline
+## Flow
 
-```
-Toutes les 2h :
-  ├─ Dernier run complet < 12h ? → stop
-  ├─ Hash AFNIC identique ? → stop
-  └─ Hash différent → pipeline :
-       ├─ 1. Diff AFNIC → drops du jour
-       ├─ 2. Filtre DNS (répond = on écarte)
-       ├─ 3. Filtre WHOIS (registrar présent = on écarte)
-       ├─ 4. Filtre Wayback (pas d'historique = on écarte)
-       └─ 5. Mail avec fichier domaines-dd-mm-yy.xlsx en pièce jointe
-```
+Every day the workflow:
 
-## Structure des fichiers à créer dans ton repo
+1. opens `https://member.expireddomains.net/domains/expiredfr/?flast24=1`
+2. reuses a persisted logged-in Playwright session
+3. scrapes `Domain`, `DP`, and source availability status
+4. checks live DNS
+5. checks AFNIC RDAP only for domains with no DNS response
+6. keeps only domains confirmed available
+7. deduplicates against already-sent domains
+8. sends the daily CSV by email
+9. commits updated state and reports
 
-```
-ton-repo/
-├── .github/
-│   └── workflows/
-│       └── main.yml          ← le workflow GitHub Actions
-├── scripts/
-│   └── check_domains.py      ← le pipeline complet
-├── data/
-│   ├── last_hash.txt         ← laisser vide
-│   ├── last_run.txt          ← laisser vide
-│   └── previous_domains.txt  ← laisser vide
-└── README.md
+## Files
+
+```text
+.github/workflows/main.yaml
+scripts/check_domains.py
+scripts/capture_storage_state.py
+data/sent_domains.json
+reports/daily/
+reports/history/
 ```
 
-## Installation
+## Secrets
 
-### 1. Créer le repo GitHub
+Add these GitHub Actions secrets:
 
-- Crée un repo **privé** sur GitHub
-- Reproduis exactement la structure ci-dessus
-- Les fichiers dans `data/` doivent exister mais être vides
+- `GMAIL_ADDRESS`
+- `GMAIL_APP_PASSWORD`
+- `RECIPIENT_EMAIL`
+- `EXPIREDDOMAINS_STORAGE_STATE_B64`
 
-### 2. Configurer les Secrets GitHub
+## Generate the ExpiredDomains session
 
-Dans ton repo → **Settings → Secrets and variables → Actions → New repository secret**
+Run locally:
 
-| Nom | Valeur |
-|-----|--------|
-| `GMAIL_ADDRESS` | Ton adresse Gmail d'envoi |
-| `GMAIL_APP_PASSWORD` | Mot de passe d'application Gmail (voir ci-dessous) |
-| `RECIPIENT_EMAIL` | L'adresse qui reçoit les alertes |
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python -m playwright install chromium
+python scripts/capture_storage_state.py
+```
 
-### 3. Créer un mot de passe d'application Gmail
+Then:
 
-1. Va sur [myaccount.google.com](https://myaccount.google.com)
-2. Sécurité → Validation en deux étapes (doit être activée)
-3. Sécurité → Mots de passe des applications
-4. Crée un mot de passe pour "Mail"
-5. Copie le code généré (16 caractères) → c'est ton `GMAIL_APP_PASSWORD`
+1. log in manually in the opened browser
+2. tick `Remember Me`
+3. validate the email code if requested
+4. once redirected to the member area, return to the terminal and press Enter
+5. a `storage_state.json` file will be created at the repo root
 
-### 4. Activer GitHub Actions
+Convert it to base64 for GitHub:
 
-- Va dans l'onglet **Actions** de ton repo
-- Clique sur **"I understand my workflows, go ahead and enable them"**
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes("storage_state.json")) | Set-Clipboard
+```
 
-### 5. Premier run
+Paste that value into the GitHub secret `EXPIREDDOMAINS_STORAGE_STATE_B64`.
 
-Le premier run initialise `previous_domains.txt` sans envoyer de mail.
-À partir du deuxième run, le diff fonctionne normalement.
+## Notes
 
-Tu peux déclencher un run manuel via **Actions → FR Domain Watcher → Run workflow**.
-
-## Ce que tu reçois par mail
-
-Un fichier `domaines-dd-mm-yy.xlsx` en pièce jointe avec :
-- La liste des domaines .fr libres du jour
-- La date de détection
-
-## 100% gratuit
-
-- AFNIC OpenData : gratuit
-- DNS check : gratuit (python dnspython)
-- WHOIS : gratuit (python-whois)
-- Wayback Machine : gratuit
-- GitHub Actions : gratuit
-- Gmail SMTP : gratuit
+- If the persisted session expires, the workflow fails explicitly.
+- In that case, regenerate `storage_state.json` locally and update the secret.
+- The script uses AFNIC RDAP as the final source of truth for `.fr` availability.

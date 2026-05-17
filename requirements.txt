@@ -1,0 +1,4 @@
+beautifulsoup4==4.12.3
+dnspython==2.6.1
+playwright==1.53.0
+requests==2.32.3
