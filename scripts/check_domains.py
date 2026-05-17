@@ -24,6 +24,8 @@ TARGET_URL = os.getenv(
     "https://member.expireddomains.net/domains/expiredfr/?flast24=1",
 )
 PAGE_SIZE = int(os.getenv("EXPIREDDOMAINS_PAGE_SIZE", "25"))
+PAGE_RETRIES = int(os.getenv("EXPIREDDOMAINS_PAGE_RETRIES", "3"))
+MAX_CONSECUTIVE_EMPTY_PAGES = int(os.getenv("EXPIREDDOMAINS_MAX_CONSECUTIVE_EMPTY_PAGES", "2"))
 STORAGE_STATE_B64 = os.getenv("EXPIREDDOMAINS_STORAGE_STATE_B64", "").strip()
 STORAGE_STATE_FILE = os.getenv("EXPIREDDOMAINS_STORAGE_STATE_FILE", "storage_state.json")
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
@@ -119,12 +121,12 @@ def ensure_valid_member_page(current_url: str, html: str) -> None:
         )
 
 
-def parse_candidates_from_html(html: str) -> list[CandidateDomain]:
+def extract_listing_table(html: str):
     soup = BeautifulSoup(html, "html.parser")
-    table = soup.select_one("table.base1")
-    if table is None:
-        raise RuntimeError("ExpiredDomains listing table not found. Session may be invalid.")
+    return soup.select_one("table.base1")
 
+
+def parse_candidates_from_table(table) -> list[CandidateDomain]:
     rows = table.select("tbody tr")
     candidates: list[CandidateDomain] = []
 
@@ -181,31 +183,72 @@ def scrape_expireddomains(storage_state_path: Path) -> list[CandidateDomain]:
 
         deduped: dict[str, CandidateDomain] = {}
         page_index = 0
+        consecutive_pages_without_data = 0
 
         while True:
             start = page_index * PAGE_SIZE
             page_url = build_paginated_url(start)
             log_info(f"Scraping ExpiredDomains page {page_index + 1} ({page_url})")
+            page_candidates: list[CandidateDomain] | None = None
+            page_error: str | None = None
 
-            try:
-                page.goto(page_url, wait_until="domcontentloaded")
-                page.wait_for_load_state("networkidle")
-            except PlaywrightTimeoutError as exc:
-                browser.close()
-                raise RuntimeError(f"ExpiredDomains page load timeout: {exc}") from exc
+            for attempt in range(1, PAGE_RETRIES + 1):
+                try:
+                    page.goto(page_url, wait_until="domcontentloaded")
+                    page.wait_for_load_state("networkidle")
+                except PlaywrightTimeoutError as exc:
+                    page_error = f"ExpiredDomains page load timeout: {exc}"
+                    log_warn(
+                        f"Page {page_index + 1} attempt {attempt}/{PAGE_RETRIES} failed: "
+                        f"{page_error}"
+                    )
+                    if attempt < PAGE_RETRIES:
+                        time.sleep(min(attempt, 3))
+                    continue
 
-            html = page.content()
-            current_url = page.url
-            ensure_valid_member_page(current_url, html)
+                html = page.content()
+                current_url = page.url
+                ensure_valid_member_page(current_url, html)
 
-            page_candidates = parse_candidates_from_html(html)
-            if not page_candidates:
-                log_info(f"Empty listing reached on page {page_index + 1}, stopping pagination")
+                table = extract_listing_table(html)
+                if table is None:
+                    page_error = "listing table not found"
+                    log_warn(
+                        f"Page {page_index + 1} attempt {attempt}/{PAGE_RETRIES} failed: "
+                        f"{page_error}"
+                    )
+                    if attempt < PAGE_RETRIES:
+                        time.sleep(min(attempt, 3))
+                    continue
+
+                page_candidates = parse_candidates_from_table(table)
+                page_error = None
                 break
 
-            log_info(f"Found {len(page_candidates)} row(s) on page {page_index + 1}")
-            for candidate in page_candidates:
-                deduped[candidate.domain] = candidate
+            if page_candidates is None:
+                consecutive_pages_without_data += 1
+                log_warn(
+                    f"Skipping page {page_index + 1} after {PAGE_RETRIES} failed attempt(s). "
+                    f"Consecutive pages without data: {consecutive_pages_without_data}"
+                )
+            elif not page_candidates:
+                consecutive_pages_without_data += 1
+                log_info(
+                    f"No rows on page {page_index + 1}. "
+                    f"Consecutive pages without data: {consecutive_pages_without_data}"
+                )
+            else:
+                consecutive_pages_without_data = 0
+                log_info(f"Found {len(page_candidates)} row(s) on page {page_index + 1}")
+                for candidate in page_candidates:
+                    deduped[candidate.domain] = candidate
+
+            if consecutive_pages_without_data >= MAX_CONSECUTIVE_EMPTY_PAGES:
+                log_info(
+                    f"Stopping pagination after {consecutive_pages_without_data} consecutive "
+                    "pages without data"
+                )
+                break
 
             page_index += 1
 
