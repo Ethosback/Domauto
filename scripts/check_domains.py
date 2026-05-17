@@ -23,6 +23,7 @@ TARGET_URL = os.getenv(
     "EXPIREDDOMAINS_TARGET_URL",
     "https://member.expireddomains.net/domains/expiredfr/?flast24=1",
 )
+PAGE_SIZE = int(os.getenv("EXPIREDDOMAINS_PAGE_SIZE", "25"))
 STORAGE_STATE_B64 = os.getenv("EXPIREDDOMAINS_STORAGE_STATE_B64", "").strip()
 STORAGE_STATE_FILE = os.getenv("EXPIREDDOMAINS_STORAGE_STATE_FILE", "storage_state.json")
 GMAIL_ADDRESS = os.environ["GMAIL_ADDRESS"]
@@ -40,6 +41,8 @@ RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
 class CandidateDomain:
     domain: str
     dp: str
+    cf: str
+    tf: str
     source_status: str
 
 
@@ -103,31 +106,20 @@ def write_storage_state(base_dir: Path) -> Path:
     return storage_state_path
 
 
-def scrape_expireddomains(storage_state_path: Path) -> list[CandidateDomain]:
-    log_info("Opening ExpiredDomains with persisted session")
+def build_paginated_url(start: int) -> str:
+    if start <= 0:
+        return TARGET_URL
+    return f"https://member.expireddomains.net/domains/expiredfr/?start={start}&flast24=1#listing"
 
-    with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True)
-        context = browser.new_context(storage_state=str(storage_state_path))
-        page = context.new_page()
-        page.set_default_timeout(PAGE_TIMEOUT_MS)
 
-        try:
-            page.goto(TARGET_URL, wait_until="domcontentloaded")
-            page.wait_for_load_state("networkidle")
-        except PlaywrightTimeoutError as exc:
-            browser.close()
-            raise RuntimeError(f"ExpiredDomains page load timeout: {exc}") from exc
-
-        html = page.content()
-        current_url = page.url
-        browser.close()
-
+def ensure_valid_member_page(current_url: str, html: str) -> None:
     if "/login/" in current_url or "Login" in html:
         raise RuntimeError(
             "ExpiredDomains session is invalid or expired. Regenerate storage_state.json."
         )
 
+
+def parse_candidates_from_html(html: str) -> list[CandidateDomain]:
     soup = BeautifulSoup(html, "html.parser")
     table = soup.select_one("table.base1")
     if table is None:
@@ -152,14 +144,72 @@ def scrape_expireddomains(storage_state_path: Path) -> list[CandidateDomain]:
         dp_cell = row.select_one("td.field_domainpop")
         dp = dp_cell.get_text(" ", strip=True) if dp_cell else ""
 
+        cf_cell = row.select_one(
+            "td.field_majesticseo_cf, td.field_majestic_citationflow, td.field_citationflow"
+        )
+        cf = cf_cell.get_text(" ", strip=True) if cf_cell else ""
+
+        tf_cell = row.select_one(
+            "td.field_majesticseo_tf, td.field_majestic_trustflow, td.field_trustflow"
+        )
+        tf = tf_cell.get_text(" ", strip=True) if tf_cell else ""
+
         status_link = row.select_one("td.field_whois a")
         source_status = status_link.get_text(" ", strip=True).lower() if status_link else ""
 
-        candidates.append(CandidateDomain(domain=domain, dp=dp, source_status=source_status))
+        candidates.append(
+            CandidateDomain(
+                domain=domain,
+                dp=dp,
+                cf=cf,
+                tf=tf,
+                source_status=source_status,
+            )
+        )
 
-    deduped: dict[str, CandidateDomain] = {}
-    for candidate in candidates:
-        deduped[candidate.domain] = candidate
+    return candidates
+
+
+def scrape_expireddomains(storage_state_path: Path) -> list[CandidateDomain]:
+    log_info("Opening ExpiredDomains with persisted session")
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=True)
+        context = browser.new_context(storage_state=str(storage_state_path))
+        page = context.new_page()
+        page.set_default_timeout(PAGE_TIMEOUT_MS)
+
+        deduped: dict[str, CandidateDomain] = {}
+        page_index = 0
+
+        while True:
+            start = page_index * PAGE_SIZE
+            page_url = build_paginated_url(start)
+            log_info(f"Scraping ExpiredDomains page {page_index + 1} ({page_url})")
+
+            try:
+                page.goto(page_url, wait_until="domcontentloaded")
+                page.wait_for_load_state("networkidle")
+            except PlaywrightTimeoutError as exc:
+                browser.close()
+                raise RuntimeError(f"ExpiredDomains page load timeout: {exc}") from exc
+
+            html = page.content()
+            current_url = page.url
+            ensure_valid_member_page(current_url, html)
+
+            page_candidates = parse_candidates_from_html(html)
+            if not page_candidates:
+                log_info(f"Empty listing reached on page {page_index + 1}, stopping pagination")
+                break
+
+            log_info(f"Found {len(page_candidates)} row(s) on page {page_index + 1}")
+            for candidate in page_candidates:
+                deduped[candidate.domain] = candidate
+
+            page_index += 1
+
+        browser.close()
 
     log_info(f"{len(deduped)} candidate domain(s) scraped from ExpiredDomains")
     return list(deduped.values())
@@ -229,6 +279,8 @@ def filter_available_domains(candidates: list[CandidateDomain]) -> list[dict[str
             {
                 "domain": candidate.domain,
                 "dp": candidate.dp,
+                "cf": candidate.cf,
+                "tf": candidate.tf,
                 "source_status": candidate.source_status,
                 "detected_on": date.today().isoformat(),
             }
@@ -244,7 +296,7 @@ def write_daily_csv(path: Path, rows: list[dict[str, str]]) -> None:
     with path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["domain", "dp", "source_status", "detected_on"],
+            fieldnames=["domain", "dp", "cf", "tf", "source_status", "detected_on"],
         )
         writer.writeheader()
         writer.writerows(rows)
@@ -256,7 +308,7 @@ def append_history_csv(path: Path, rows: list[dict[str, str]]) -> None:
     with path.open("a", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(
             handle,
-            fieldnames=["domain", "dp", "source_status", "detected_on"],
+            fieldnames=["domain", "dp", "cf", "tf", "source_status", "detected_on"],
         )
         if not file_exists:
             writer.writeheader()
